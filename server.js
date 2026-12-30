@@ -8,6 +8,7 @@ const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 
 const app = express();
+app.disable("x-powered-by");
 const PORT = process.env.PORT || 45123;
 
 app.use(express.json({ limit: "5mb" }));
@@ -58,6 +59,140 @@ const RUN_METRICS_CONFIG = {
   ...(SERVER_CONFIG.runMetrics || {})
 };
 const WEATHER_CACHE = new Map();
+const WEATHER_CACHE_MAX_ENTRIES = 500;
+const WEATHER_CACHE_TTL_MS = 60 * 60 * 1000;
+
+const MAX_INPUT_POINTS = 5000;
+const MAX_LAPS = 200;
+const MAX_TOTAL_POINTS = 25000;
+const MAX_TOTAL_DISTANCE_METERS = 250000;
+const MIN_PACE_SEC_PER_KM = 120;
+const MAX_PACE_SEC_PER_KM = 1800;
+
+function getCachedWeatherFetch(url, timeoutMs) {
+  const now = Date.now();
+  const cached = WEATHER_CACHE.get(url);
+  if (cached && cached.expiresAt > now) {
+    return cached.promise;
+  }
+  if (cached) {
+    WEATHER_CACHE.delete(url);
+  }
+  if (WEATHER_CACHE.size >= WEATHER_CACHE_MAX_ENTRIES) {
+    for (const [k, entry] of WEATHER_CACHE) {
+      if (entry.expiresAt <= now) {
+        WEATHER_CACHE.delete(k);
+      }
+    }
+    while (WEATHER_CACHE.size >= WEATHER_CACHE_MAX_ENTRIES) {
+      const oldestKey = WEATHER_CACHE.keys().next().value;
+      WEATHER_CACHE.delete(oldestKey);
+    }
+  }
+  const promise = fetchJsonWithTimeout(url, timeoutMs);
+  WEATHER_CACHE.set(url, { promise, expiresAt: now + WEATHER_CACHE_TTL_MS });
+  return promise;
+}
+
+function validateAndExpandTrack(body) {
+  const {
+    startTime,
+    points,
+    paceSecondsPerKm,
+    hrRest,
+    hrMax,
+    lapCount,
+    pointsIncludeLaps,
+    variantIndex
+  } = body || {};
+
+  if (!startTime || !points || !Array.isArray(points) || points.length < 2) {
+    return { error: "缺少参数：需要 startTime、至少两个轨迹点 points" };
+  }
+  if (points.length > MAX_INPUT_POINTS) {
+    return { error: `轨迹点数量过多（最多支持 ${MAX_INPUT_POINTS} 个点）` };
+  }
+
+  for (let i = 0; i < points.length; i++) {
+    const p = points[i];
+    const lat = Number(p?.lat);
+    const lng = Number(p?.lng);
+    if (!Number.isFinite(lat) || !Number.isFinite(lng) || lat < -90 || lat > 90 || lng < -180 || lng > 180) {
+      return { error: "轨迹点经纬度格式不正确" };
+    }
+  }
+
+  const startDate = new Date(startTime);
+  if (Number.isNaN(startDate.getTime())) {
+    return { error: "startTime 格式不正确" };
+  }
+
+  const paceRaw = Number(paceSecondsPerKm);
+  const pace = Number.isFinite(paceRaw) && paceRaw > 0
+    ? clamp(paceRaw, MIN_PACE_SEC_PER_KM, MAX_PACE_SEC_PER_KM)
+    : 360;
+  const hrRestVal = clampNumber(Number(hrRest), 30, 150, 60);
+  const hrMaxVal = clampNumber(Number(hrMax), Math.max(hrRestVal + 10, 100), 230, 180);
+
+  const lapsRaw = Number(lapCount);
+  const laps = Number.isFinite(lapsRaw) && lapsRaw > 0 ? lapsRaw : 1;
+  if (laps > MAX_LAPS) {
+    return { error: `圈数超出上限（最多支持 ${MAX_LAPS} 圈）` };
+  }
+
+  const variantRaw = Number(variantIndex);
+  const variant = Number.isFinite(variantRaw) && variantRaw > 0 ? Math.min(Math.floor(variantRaw), 1000) : 1;
+
+  const basePoints = pointsIncludeLaps ? points : buildClosedBasePoints(points);
+  const usedLaps = pointsIncludeLaps ? laps : Math.max(1, Math.floor(laps));
+  const projectedCount = pointsIncludeLaps ? basePoints.length : basePoints.length * usedLaps;
+  if (projectedCount > MAX_TOTAL_POINTS) {
+    return { error: `总轨迹点数超出上限（最多支持 ${MAX_TOTAL_POINTS} 个点）` };
+  }
+
+  const allPoints = [];
+  if (pointsIncludeLaps) {
+    allPoints.push(...basePoints);
+  } else {
+    for (let lapIndex = 0; lapIndex < usedLaps; lapIndex++) {
+      for (let i = 0; i < basePoints.length; i++) {
+        allPoints.push(basePoints[i]);
+      }
+    }
+  }
+
+  const distances = [0];
+  let totalDist = 0;
+  for (let i = 1; i < allPoints.length; i++) {
+    const d = haversineDistance(
+      allPoints[i - 1].lat,
+      allPoints[i - 1].lng,
+      allPoints[i].lat,
+      allPoints[i].lng
+    );
+    totalDist += d;
+    distances.push(totalDist);
+  }
+
+  if (totalDist === 0) {
+    return { error: "轨迹距离为 0，请绘制更长的路线" };
+  }
+  if (totalDist > MAX_TOTAL_DISTANCE_METERS) {
+    return { error: `总轨迹距离超出上限（最多支持 ${MAX_TOTAL_DISTANCE_METERS / 1000} 公里）` };
+  }
+
+  return {
+    startDate,
+    pace,
+    hrRestVal,
+    hrMaxVal,
+    usedLaps,
+    variant,
+    allPoints,
+    distances,
+    totalDist
+  };
+}
 
 function toSemicircles(deg) {
   return Math.round((deg * 2147483648) / 180);
@@ -418,10 +553,7 @@ async function fetchWeatherForActivity(startDate, endDate, points) {
     for (const endpoint of endpoints) {
       const url = buildWeatherUrl(endpoint, point, startDate, endDate);
       try {
-        if (!WEATHER_CACHE.has(url)) {
-          WEATHER_CACHE.set(url, fetchJsonWithTimeout(url, WEATHER_CONFIG.timeoutMs));
-        }
-        const data = await WEATHER_CACHE.get(url);
+        const data = await getCachedWeatherFetch(url, WEATHER_CONFIG.timeoutMs);
         const series = parseWeatherSeries(data);
         if (!series.length) {
           throw new Error("weather response has no usable hourly data");
@@ -827,64 +959,12 @@ function computeRunningMetrics(samples, totalDist, totalDurationSec) {
 
 app.post("/api/preview", (req, res) => {
   try {
-    const {
-      startTime,
-      points,
-      paceSecondsPerKm,
-      hrRest,
-      hrMax,
-      lapCount,
-      pointsIncludeLaps
-    } = req.body || {};
-
-    if (!startTime || !points || !Array.isArray(points) || points.length < 2) {
-      return res.status(400).json({
-        error: "缺少参数：需要 startTime、至少两个轨迹点 points"
-      });
+    const parsed = validateAndExpandTrack(req.body);
+    if (parsed.error) {
+      return res.status(400).json({ error: parsed.error });
     }
 
-    const startDate = new Date(startTime);
-    if (Number.isNaN(startDate.getTime())) {
-      return res.status(400).json({ error: "startTime 格式不正确" });
-    }
-
-    const pace = Number(paceSecondsPerKm) > 0 ? Number(paceSecondsPerKm) : 360;
-    const hrRestVal = Number.isFinite(Number(hrRest)) ? Number(hrRest) : 60;
-    const hrMaxVal = Number.isFinite(Number(hrMax)) ? Number(hrMax) : 180;
-    const lapsRaw = Number(lapCount);
-    const laps = Number.isFinite(lapsRaw) && lapsRaw > 0 ? lapsRaw : 1;
-
-    const basePoints = pointsIncludeLaps ? points : buildClosedBasePoints(points);
-    const allPoints = [];
-    const usedLaps = pointsIncludeLaps ? laps : Math.max(1, Math.floor(laps));
-
-    if (pointsIncludeLaps) {
-      allPoints.push(...basePoints);
-    } else {
-      for (let lapIndex = 0; lapIndex < usedLaps; lapIndex++) {
-        for (let i = 0; i < basePoints.length; i++) {
-          const p = basePoints[i];
-          allPoints.push(p);
-        }
-      }
-    }
-
-    const distances = [0];
-    let totalDist = 0;
-    for (let i = 1; i < allPoints.length; i++) {
-      const d = haversineDistance(
-        allPoints[i - 1].lat,
-        allPoints[i - 1].lng,
-        allPoints[i].lat,
-        allPoints[i].lng
-      );
-      totalDist += d;
-      distances.push(totalDist);
-    }
-
-    if (totalDist === 0) {
-      return res.status(400).json({ error: "轨迹距离为 0，请绘制更长的路线" });
-    }
+    const { allPoints, distances, totalDist, pace, hrRestVal, hrMaxVal, usedLaps } = parsed;
 
     const { samples, totalDurationSec } = computeSamples(
       allPoints,
@@ -909,69 +989,22 @@ app.post("/api/preview", (req, res) => {
 
 app.post("/api/generate-fit", async (req, res) => {
   try {
+    const parsed = validateAndExpandTrack(req.body);
+    if (parsed.error) {
+      return res.status(400).json({ error: parsed.error });
+    }
+
     const {
-      startTime,
-      points,
-      paceSecondsPerKm,
-      hrRest,
-      hrMax,
-      lapCount,
-      pointsIncludeLaps,
-      variantIndex
-    } = req.body || {};
-
-    if (!startTime || !points || !Array.isArray(points) || points.length < 2) {
-      return res.status(400).json({
-        error: "缺少参数：需要 startTime、至少两个轨迹点 points"
-      });
-    }
-
-    const startDate = new Date(startTime);
-    if (Number.isNaN(startDate.getTime())) {
-      return res.status(400).json({ error: "startTime 格式不正确" });
-    }
-
-    const pace = Number(paceSecondsPerKm) > 0 ? Number(paceSecondsPerKm) : 360;
-    const hrRestVal = Number.isFinite(Number(hrRest)) ? Number(hrRest) : 60;
-    const hrMaxVal = Number.isFinite(Number(hrMax)) ? Number(hrMax) : 180;
-    const lapsRaw = Number(lapCount);
-    const laps = Number.isFinite(lapsRaw) && lapsRaw > 0 ? lapsRaw : 1;
-    const variantRaw = Number(variantIndex);
-    const variant =
-      Number.isFinite(variantRaw) && variantRaw > 0
-        ? Math.floor(variantRaw)
-        : 1;
-
-    const basePoints = pointsIncludeLaps ? points : buildClosedBasePoints(points);
-    const allPoints = [];
-    const usedLaps = pointsIncludeLaps ? laps : Math.max(1, Math.floor(laps));
-
-    if (pointsIncludeLaps) {
-      allPoints.push(...basePoints);
-    } else {
-      for (let lapIndex = 0; lapIndex < usedLaps; lapIndex++) {
-        for (let i = 0; i < basePoints.length; i++) {
-          allPoints.push(basePoints[i]);
-        }
-      }
-    }
-
-    const distances = [0];
-    let totalDist = 0;
-    for (let i = 1; i < allPoints.length; i++) {
-      const d = haversineDistance(
-        allPoints[i - 1].lat,
-        allPoints[i - 1].lng,
-        allPoints[i].lat,
-        allPoints[i].lng
-      );
-      totalDist += d;
-      distances.push(totalDist);
-    }
-
-    if (totalDist === 0) {
-      return res.status(400).json({ error: "轨迹距离为 0，请绘制更长的路线" });
-    }
+      startDate,
+      pace,
+      hrRestVal,
+      hrMaxVal,
+      usedLaps,
+      variant,
+      allPoints,
+      distances,
+      totalDist
+    } = parsed;
 
     const { samples: baseSamples, totalDurationSec } = computeSamples(
       allPoints,
